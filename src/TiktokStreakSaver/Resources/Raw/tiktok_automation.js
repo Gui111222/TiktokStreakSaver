@@ -13,6 +13,12 @@
     var checkedUsernames = {};
     var newItemsFound = 0;
     var resultReported = false;
+    var chatsRead = 0;
+    var handlesRead = 0;
+    var chatsUnreadable = 0;
+    var panelDumped = false;
+    var NOT_FOUND = 'User not found in chat list';
+    var UNREADABLE = 'Could not read who the open chats belong to; TikTok layout may have changed';
 
     var log = function (msg) {
         if (typeof StreakApp == 'undefined') {
@@ -210,13 +216,13 @@
         scrollAttempts++;
         if (scrollAttempts > maxScrollAttempts) {
             log('[SCROLL] Max scroll attempts reached (' + maxScrollAttempts + ')');
-            reportError('User not found in chat list');
+            reportNotFound();
             return;
         }
         var container = findChatListContainer();
         if (!container) {
             log('[SCROLL] No scrollable chat container found');
-            reportError('User not found in chat list');
+            reportNotFound();
             return;
         }
         var prevScrollTop = container.scrollTop;
@@ -232,7 +238,7 @@
 
             if (container.scrollTop <= prevScrollTop) {
                 log('[SCROLL] Scroll did not move — end of list');
-                reportError('User not found in chat list');
+                reportNotFound();
                 return;
             }
 
@@ -248,29 +254,85 @@
         }, 2000);
     };
 
-    // ── Username Detection ───────────────────────────────────────────────────
+    // ── Recipient Detection ──────────────────────────────────────────────────
+    //
+    // Two inbox layouts are supported:
+    //  - older: a chat header ([data-e2e="chat-header"] or a "ChatHeader" class)
+    //    that links to the profile of the other person;
+    //  - newer (Dec 2026): a panel [data-e2e="dm-new-chatbox"] that shows the
+    //    @username in [data-e2e="chat-uniqueid"] and the name in
+    //    [data-e2e="dm-new-chat-nickname"], with no chat header and no link.
+    // The recipient is only ever read from those places. Profile links in the
+    // messages, the chat list or the menus belong to other people.
 
-    var findCurrentChatUsername = function () {
-        var chatHeader = document.querySelector('[data-e2e="chat-header"]') ||
-            document.querySelector('[class*="ChatHeader"]') ||
-            document.querySelector('[class*="chatHeader"]') ||
-            document.querySelector('[class*="DivChatHeader"]');
+    var HANDLE_SELECTOR = '[data-e2e="chat-uniqueid"], [data-e2e="dm-new-chat-uniqueid"]';
+    var TITLE_SELECTOR = '[data-e2e="dm-new-chat-nickname"], [data-e2e="chat-nickname"]';
+    var NOT_HEADER = '[data-e2e*="conversation-item"], [data-e2e*="conversation-list"], [data-e2e*="chat-list"], ' +
+        '[data-e2e*="message-list"], [data-e2e*="chat-item"], [data-e2e^="inbox-"], nav, [role="navigation"], [contenteditable]';
 
-        if (chatHeader) {
-            var headerLink = chatHeader.querySelector('a[href*="/@"]');
-            if (headerLink) {
-                var href = headerLink.getAttribute('href') || '';
-                var match = href.match(/\/@([^\/]+)/);
-                return match ? match[1] : '';
-            }
-            log('[HEADER] ChatHeader found but no a[href*="/@"] link inside it');
-        } else {
-            log('[HEADER] No ChatHeader element found on page');
+    var findChatBox = function () {
+        return document.querySelector('[data-e2e="dm-new-chatbox"]');
+    };
+
+    var findChatHeader = function () {
+        var root = findChatBox() || document;
+        return root.querySelector('[data-e2e="chat-header"]') ||
+            root.querySelector('[data-e2e="dm-new-conversation-header"]') ||
+            root.querySelector('[class*="ChatHeader"]') ||
+            root.querySelector('[class*="chatHeader"]');
+    };
+
+    var cleanName = function (value) {
+        return String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+    };
+
+    var handleFromText = function (value) {
+        var first = cleanName(value).replace(/^@/, '').split(' ')[0];
+        return /^[\w.]+$/.test(first) ? first : '';
+    };
+
+    // Returns { handle, title }. The handle is empty for a group, for a chat that
+    // is still loading, and whenever the page shows two different ones.
+    var readOpenChat = function () {
+        var box = findChatBox();
+        var header = findChatHeader();
+        var handles = {};
+        var i;
+
+        var marked = (box || document).querySelectorAll(HANDLE_SELECTOR);
+        for (i = 0; i < marked.length; i++) {
+            if (marked[i].closest(NOT_HEADER)) continue;
+            var shown = handleFromText(marked[i].textContent);
+            if (shown) handles[shown.toLowerCase()] = shown;
         }
 
-        // Never guess the recipient from arbitrary profile links elsewhere on the page.
-        log('[HEADER] Could not verify recipient from the active chat header');
-        return '';
+        var links = header ? header.querySelectorAll('a[href*="/@"]') : [];
+        for (i = 0; i < links.length; i++) {
+            var match = (links[i].getAttribute('href') || '').match(/\/@([^\/?#]+)/);
+            if (match) handles[match[1].toLowerCase()] = match[1];
+        }
+
+        var titleEl = null;
+        var titles = (box || document).querySelectorAll(TITLE_SELECTOR);
+        for (i = 0; i < titles.length && !titleEl; i++) {
+            if (!titles[i].closest(NOT_HEADER)) titleEl = titles[i];
+        }
+
+        var keys = Object.keys(handles);
+        if (keys.length > 1) {
+            log('[HEADER] ' + keys.length + ' different usernames in the open chat, refusing to choose');
+        }
+        return {
+            handle: keys.length === 1 ? handles[keys[0]] : '',
+            ambiguous: keys.length > 1,
+            title: titleEl ? cleanName(titleEl.textContent) : ''
+        };
+    };
+
+    var findCurrentChatUsername = function () {
+        var handle = readOpenChat().handle;
+        if (!handle) log('[HEADER] Could not verify recipient from the open chat');
+        return handle;
     };
 
     var isTargetUser = function (currentName) {
@@ -282,40 +344,98 @@
         return currentName.toLowerCase().trim() === userName.toLowerCase().trim();
     };
 
-    // Get the header text for group matching (no profile link needed)
+    // Name of the open group, or '' when the open chat is a DM (it shows a @username).
     var findCurrentChatName = function () {
-        var header = document.querySelector('[data-e2e="chat-header"]') ||
-            document.querySelector('[class*="ChatHeader"]') ||
-            document.querySelector('[class*="chatHeader"]') ||
-            document.querySelector('[class*="DivChatHeader"]');
+        var chat = readOpenChat();
+        if (chat.handle || chat.ambiguous) {
+            log('[HEADER] Detected as DM (has a username)');
+            return '';
+        }
+        if (chat.title) {
+            log('[HEADER] Detected as GROUP (name without a username)');
+            return chat.title;
+        }
+
+        var header = findChatHeader();
         if (!header) {
             log('[HEADER] No chat header found');
             return '';
         }
+        log('[HEADER] Treating as potential group (no profile link)');
+        return cleanName(header.textContent);
+    };
 
-        var headerText = (header.textContent || '').trim();
-        var profileLink = header.querySelector('a[href*="/@"]');
-        
-        // Group-specific markers from detect_groups.js
-        var hasGroupClass = !!header.querySelector('[class*="group"], [class*="Group"], [class*="member"], [class*="Member"]');
-        var memberMatch = headerText.match(/(\d+)\s*member/i);
-        var avatars = header.querySelectorAll('img');
+    var isTargetChatOpen = function () {
+        return isTargetUser(isGroup ? findCurrentChatName() : findCurrentChatUsername());
+    };
 
-        log('[HEADER] Detect: profileLink=' + !!profileLink + ', groupClass=' + hasGroupClass + ', memberMatch=' + !!memberMatch + ', avatars=' + avatars.length);
-
-        if (profileLink) {
-            log('[HEADER] Detected as DM (has profile link)');
-            return '';
+    // Structure only: tag names, data-e2e values and class names, never any text.
+    var dumpChatPanelOnce = function () {
+        if (panelDumped) return;
+        panelDumped = true;
+        var path = function (el) {
+            var parts = [];
+            for (var k = 0; el && el !== document.body && k < 8; k++, el = el.parentElement) {
+                var e2e = el.getAttribute('data-e2e');
+                var cls = (el.getAttribute('class') || '').split(' ')[0].substring(0, 40);
+                parts.push(el.tagName.toLowerCase() + (e2e ? '[' + e2e + ']' : '') + (cls ? '.' + cls : ''));
+            }
+            return parts.join(' < ');
+        };
+        log('=== OPEN CHAT STRUCTURE START ===');
+        dumpDataE2eValues();
+        var probes = ['[data-e2e="dm-new-chatbox"]', HANDLE_SELECTOR, TITLE_SELECTOR, '[class*="Header"]',
+            '[data-e2e*="chat-item"]', '[contenteditable="true"]'];
+        for (var i = 0; i < probes.length; i++) {
+            var hits = document.querySelectorAll(probes[i]);
+            log('[PANEL] ' + probes[i] + ' = ' + hits.length + (hits.length ? ' :: ' + path(hits[0]) : ''));
         }
+        log('=== OPEN CHAT STRUCTURE END ===');
+    };
 
-        if (hasGroupClass || memberMatch || avatars.length > 1) {
-            log('[HEADER] Detected as GROUP via markers: "' + headerText.substring(0, 30) + '"');
-            return headerText;
-        }
+    // Clicks a conversation and waits until the panel shows it, instead of a fixed
+    // delay: a slow page would otherwise be read while it still shows the last chat.
+    var openChat = function (item, done) {
+        var pollMs = 200;
+        var minMs = 600;
+        var maxMs = 3000;
+        var signature = function (chat) { return chat.handle.toLowerCase() + '|' + chat.title; };
+        var rowTitleEl = item.querySelector('[data-e2e="dm-new-conversation-nickname"]');
+        var rowTitle = rowTitleEl ? cleanName(rowTitleEl.textContent) : '';
+        var before = signature(readOpenChat());
+        var clicks = 0;
 
-        // Conservative fallback: if there is NO profile link, we treat it as a potential group
-        log('[HEADER] Treating as potential group (no profile link): "' + headerText.substring(0, 30) + '"');
-        return headerText;
+        var clickAndWait = function () {
+            clicks++;
+            item.click();
+            var startedAt = Date.now();
+            var last = null;
+            var poll = function () {
+                if (resultReported) return;
+                var chat = readOpenChat();
+                var now = signature(chat);
+                var elapsed = Date.now() - startedAt;
+                var sameName = !rowTitle || !chat.title || rowTitle === chat.title;
+                // A missing username means a group or a chat still loading: wait the full time.
+                if (elapsed >= minMs && chat.handle && sameName && now !== before && now === last) {
+                    done(chat);
+                    return;
+                }
+                if (elapsed >= maxMs) {
+                    if (now === before && !sameName && clicks < 2 && item.isConnected) {
+                        log('[CHAT] The chat did not change after the click, clicking once more');
+                        clickAndWait();
+                        return;
+                    }
+                    done(chat);
+                    return;
+                }
+                last = now;
+                setTimeout(poll, pollMs);
+            };
+            setTimeout(poll, pollMs);
+        };
+        clickAndWait();
     };
 
     // ── Message Input & Sending ──────────────────────────────────────────────
@@ -328,8 +448,9 @@
             '[role="textbox"][contenteditable="true"]',
             'div[contenteditable="true"]'
         ];
+        var root = findChatBox() || document;
         for (var i = 0; i < selectors.length; i++) {
-            var candidates = document.querySelectorAll(selectors[i]);
+            var candidates = root.querySelectorAll(selectors[i]);
             for (var j = 0; j < candidates.length; j++) {
                 var el = candidates[j];
                 if (el.getClientRects().length === 0 || el.getAttribute('aria-disabled') === 'true') continue;
@@ -506,12 +627,23 @@
         return null;
     };
 
-    var sendMessage = function (messageInput) {
-        var btn = findSendButton(messageInput);
-        if (!btn) {
-            reportError('Send button not found; TikTok layout may have changed');
-            return false;
-        }
+    // The send control only appears once TikTok has noticed the typed text.
+    var waitForSendButton = function (messageInput, done) {
+        var tries = 0;
+        var look = function () {
+            if (resultReported) return;
+            tries++;
+            var btn = findSendButton(messageInput);
+            if (btn || tries >= 6) {
+                done(btn);
+                return;
+            }
+            setTimeout(look, 500);
+        };
+        look();
+    };
+
+    var pressSend = function (btn) {
         // Some TikTok controls are SVG nodes: they have dispatchEvent but no
         // HTMLElement.click() method. Dispatch a bubbling click on the verified
         // text-send control; never fall back to media/attachment controls.
@@ -527,7 +659,6 @@
             var accepted = btn.dispatchEvent(event);
             log('[SEND] Dispatched bubbling click on text-send control; defaultNotCanceled=' + accepted);
         }
-        return true;
     };
 
         var reportSuccess = function () {
@@ -542,6 +673,19 @@
         resultReported = true;
         log('[RESULT] FAIL — ' + errorMessage);
         if (typeof StreakApp !== 'undefined') StreakApp.onMessageSent(userName, false, errorMessage, '[AttemptId]');
+    };
+
+    // "Not found" is only claimed when the chats could be read. Otherwise the page
+    // changed, and going on to the next friend would fail in the same way.
+    var reportNotFound = function () {
+        var readable = isGroup ? chatsRead : handlesRead;
+        log('[SCAN] Chats read: ' + chatsRead + ', with a username: ' + handlesRead + ', unreadable: ' + chatsUnreadable);
+        if (readable === 0) {
+            dumpChatPanelOnce();
+            reportError(UNREADABLE);
+            return;
+        }
+        reportError(NOT_FOUND);
     };
 
     var verifySend = function (messageInput, baseline) {
@@ -572,14 +716,29 @@
 
     // ── Chat Processing ──────────────────────────────────────────────────────
 
+    // The name of a chat can show before its message box does: give the box up to 5s.
     var sendMessageViaButton = function () {
-        var messageInput = findMessageInput();
+        var tries = 0;
+        var look = function () {
+            if (resultReported) return;
+            tries++;
+            var messageInput = findMessageInput();
+            if (messageInput) {
+                typeAndSend(messageInput);
+                return;
+            }
+            if (tries >= 10) {
+                log('[CHAT] Message input NOT found on page');
+                dumpChatPanelOnce();
+                reportError('Message input not found');
+                return;
+            }
+            setTimeout(look, 500);
+        };
+        setTimeout(look, 500);
+    };
 
-        if (!messageInput) {
-            log('[CHAT] Message input NOT found on page');
-            reportError('Message input not found');
-            return;
-        }
+    var typeAndSend = function (messageInput) {
 
         if (detectRateLimitNotice()) {
             reportError('TikTok rate limit detected; automation paused');
@@ -600,37 +759,25 @@
                 return;
             }
 
-            var baseline = countRenderedMessageMatches();
-            try {
-                if (sendMessage(messageInput)) verifySend(messageInput, baseline);
-            } catch (e) {
-                reportError('Send control failed: ' + e.message);
-            }
+            waitForSendButton(messageInput, function (btn) {
+                if (!btn) {
+                    reportError('Send button not found; TikTok layout may have changed');
+                    return;
+                }
+                // Last look at who the open chat belongs to, right before the only click that sends.
+                if (!isTargetChatOpen()) {
+                    reportError('Open chat changed before sending; nothing was sent');
+                    return;
+                }
+                var baseline = countRenderedMessageMatches();
+                try {
+                    pressSend(btn);
+                    verifySend(messageInput, baseline);
+                } catch (e) {
+                    reportError('Send control failed: ' + e.message);
+                }
+            });
         });
-    };
-
-    var searchForUserInCurrentChat = function () {
-        var currentName;
-        if (isGroup) {
-            currentName = findCurrentChatName();
-            log('[CHAT] Current chat: "' + (currentName || '(DM)').substring(0, 50) + '" (group target: "' + userName + '")');
-        } else {
-            currentName = findCurrentChatUsername();
-            log('[CHAT] Current chat username: "' + currentName + '" (target: "' + userName + '")');
-        }
-
-        if (currentName) {
-            checkedUsernames[currentName.toLowerCase()] = true;
-        }
-
-        if (isTargetUser(currentName)) {
-            found = true;
-            log('[CHAT] MATCH — Found ' + (isGroup ? 'group' : 'target user'));
-            sendMessageViaButton();
-            return true;
-        }
-
-        return false;
     };
 
     var checkNextChat = function () {
@@ -670,16 +817,14 @@
                     }
                     if (isTargetUser(match[1])) {
                         log('[CHAT] MATCH — Found @' + match[1] + ' in item ' + (chatIndex + 1) + ' (pre-click)');
-                        chatItem.click();
                         found = true;
-                        setTimeout(function () {
-                            var actualChat = findCurrentChatUsername();
-                            if (!isTargetUser(actualChat)) {
+                        openChat(chatItem, function (chat) {
+                            if (!isTargetUser(chat.handle)) {
                                 reportError('Chat did not open for the selected user');
                                 return;
                             }
                             sendMessageViaButton();
-                        }, 1500);
+                        });
                         return;
                     }
                     break;
@@ -688,9 +833,20 @@
         }
 
         log('[CHAT] Clicking item ' + (chatIndex + 1) + '/' + chatItems.length);
-        chatItem.click();
+        openChat(chatItem, function (chat) {
+            if (chat.handle || chat.title) {
+                chatsRead++;
+                if (chat.handle) handlesRead++;
+            } else {
+                chatsUnreadable++;
+                dumpChatPanelOnce();
+                // Five chats in a row with nothing to read: the layout changed, stop clicking.
+                if (chatsRead === 0 && chatsUnreadable >= 5 && !findChatHeader()) {
+                    reportNotFound();
+                    return;
+                }
+            }
 
-        setTimeout(function () {
             var currentName;
             if (isGroup) {
                 // Group mode: get header text, skip DMs (which have profile links)
@@ -734,7 +890,7 @@
 
             chatIndex++;
             checkNextChat();
-        }, 1500);
+        });
     };
 
     // ── Initialization with Checkpoint Retries ───────────────────────────────
@@ -750,13 +906,27 @@
             log('[INIT] Target user: ' + userName);
 
             // Pre-check: if the target chat is already open (e.g. when re-injecting between friends)
-            var preCheckName = isGroup ? findCurrentChatName() : findCurrentChatUsername();
+            var preCheckName = isGroup ? '' : readOpenChat().handle;
             if (preCheckName && isTargetUser(preCheckName)) {
-                log('[INIT] Target ' + (isGroup ? 'group' : 'chat') + ' already open: ' + preCheckName);
+                log('[INIT] Target chat already open: ' + preCheckName);
                 found = true;
-                setTimeout(sendMessageViaButton, 500);
+                sendMessageViaButton();
                 return;
             }
+
+            // The previous friend's search may have left the list scrolled down.
+            var startFromTop = function () {
+                var container = findChatListContainer();
+                if (!container || container.scrollTop === 0) {
+                    checkNextChat();
+                    return;
+                }
+                container.scrollTop = 0;
+                setTimeout(function () {
+                    chatItems = findChatItems();
+                    checkNextChat();
+                }, 1000);
+            };
 
             // Wait for actual conversation items, not just document.readyState=complete.
             // A TikTok SPA can render the shell and conversation container much earlier
@@ -774,7 +944,7 @@
                 chatItems = findChatItems();
                 if (chatItems.length > 0) {
                     log('[LOAD-WAIT] Ready: ' + chatItems.length + ' chat items after ' + elapsed + 'ms');
-                    checkNextChat();
+                    startFromTop();
                     return;
                 }
                 if (pollCount === 1 || pollCount % 5 === 0) {

@@ -37,6 +37,8 @@ public class StreakService : Service
     private const string UserNotFoundError = "User not found in chat list";
     private const string UnconfirmedSendError = "Send not confirmed";
     private const string RateLimitError = "TikTok rate limit detected";
+    // Longer than the script's own limits: up to 60s for the list to load, then every chat is opened in turn.
+    private const long AttemptTimeoutMs = 180_000;
 
     // ── Randomized Normal Messages state ──
     private List<string>? _shuffledNormalMessages;
@@ -505,7 +507,7 @@ public class StreakService : Service
         {
             if (_activeAttemptId != attemptId || _isCancelRequested) return;
             OnMessageResult(target, false, "Send not confirmed; operation timed out", attemptId);
-        }, 60000);
+        }, AttemptTimeoutMs);
     }
 
     private void ShuffleList<T>(List<T> list)
@@ -571,6 +573,14 @@ public class StreakService : Service
                 StreakScheduler.CancelSchedule(this);
                 AppLog("LIMIT", "-", "Automatic sending disabled after TikTok restriction notice");
                 CompleteService(false, "TikTok sending restriction detected. Automatic sending paused.");
+            }
+            else if (error == UserNotFoundError && _settingsService.GetSkipUnreachableUsers())
+            {
+                // The script read the chats and this friend is not among them: nothing was typed or
+                // sent, and its search is over, so the "Skip Unreachable" setting applies.
+                AppLog("SKIP", label, "Not found in chat list; continuing with the next friend");
+                _currentFriendIndex++;
+                _mainHandler?.PostDelayed(ProcessNextFriend, 3000);
             }
             else
             {
